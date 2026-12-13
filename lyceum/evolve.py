@@ -170,7 +170,7 @@ def _seed(*parts):
     return int(hashlib.sha256("|".join(str(x) for x in parts).encode()).hexdigest()[:12], 16)
 
 
-def choose(db, session_id, subject, problem="", now=None):
+def choose(db, session_id, subject, problem="", now=None, *, pending=None):
     """按（学生, 学科）选本题的 tactic 与 pace。确定性随机种子（同一会话同一道题同一版本 → 同一选择），写 bandit_log。"""
     ensure(db, now)
     v = active_version(db)
@@ -185,9 +185,19 @@ def choose(db, session_id, subject, problem="", now=None):
             if s > best_s:
                 best, best_s = arm, s
         out[param] = best
-        db.x("INSERT INTO bandit_log (ts, session_id, student, subject, param, arm, sample, version) VALUES (?,?,?,?,?,?,?,?)",
-             (now or time.time(), session_id, STUDENT, subj, param, best, round(best_s, 4), v))
+        sample = (now or time.time(), session_id, STUDENT, subj, param, best, round(best_s, 4), v)
+        if pending is None:
+            log_choices(db, [sample])
+        else:
+            pending.append(sample)
     return out
+
+
+def log_choices(db, samples):
+    """答疑先采样，模型成功后才随问答提交，失败不留下未结算的选择。"""
+    for sample in samples:
+        db.x("INSERT INTO bandit_log (ts, session_id, student, subject, param, arm, sample, version) VALUES (?,?,?,?,?,?,?,?)",
+             sample)
 
 
 def prompt_block(arms, lessons=()):
@@ -267,6 +277,18 @@ class LLMReflector(OfflineReflector):
 
 def default_reflector():
     return LLMReflector() if os.environ.get("LYCEUM_REFLECTOR") == "llm" else OfflineReflector()
+
+
+def refine_summary(db, episode):
+    """提交后可选地润色摘要；已结算的奖励、策略版本和离线决策理由保持不变。"""
+    reflector = default_reflector()
+    if reflector.name == 'offline':
+        return
+    fields = {k: v for k, v in episode.items() if k not in ('id', 'summary', 'reflector', 'version')}
+    summary = reflector.reflect(fields)
+    if summary and summary != episode['summary']:
+        db.x('UPDATE episodes SET summary=?, reflector=? WHERE id=? AND session_id=?',
+             (summary, reflector.name, episode['id'], episode['session_id']))
 
 
 def lesson_key(subject, stuck_type, tactic):

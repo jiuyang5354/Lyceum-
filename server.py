@@ -26,6 +26,7 @@ from lyceum import config as cfgmod  # noqa: E402
 from lyceum import models as modmod  # noqa: E402
 from lyceum import memory as memmod  # noqa: E402
 from lyceum.streaming import sse  # noqa: E402
+from lyceum import turns  # noqa: E402
 from lyceum.db import DB, _lock as DBLOCK  # noqa: E402
 
 DATA = os.environ.get("LYCEUM_DATA", os.path.join(ROOT, "data"))
@@ -33,6 +34,7 @@ STATIC = os.path.join(ROOT, "static")
 UPLOADS = os.path.join(DATA, "uploads")
 os.makedirs(UPLOADS, exist_ok=True)
 db = DB(os.path.join(DATA, "lyceum.db"))
+ACTIVE_TURNS = turns.ActiveTurns()
 cfgmod.apply(llm, DATA)  # 模型设置：环境变量 > DATA/config.json > 默认
 MAX_IMAGE = 6 * 1024 * 1024
 HEARTBEAT = float(os.environ.get("LYCEUM_HEARTBEAT", "15"))
@@ -269,11 +271,12 @@ class H(BaseHTTPRequestHandler):
             if p in ("/api/settings/models", "/api/settings/test", "/api/backup/import", "/api/data/clear"):
                 if not _loopback(self.client_address[0]):
                     return self.send_json({"error": "只能在本机操作"}, 403)
+                if p in ("/api/backup/import", "/api/data/clear"):
+                    with ACTIVE_TURNS.replace_data():
+                        return self.settings_action(p, b)
                 return self.settings_action(p, b)
-            if p == "/api/chat":
-                return self.chat(b)
-            if p == "/api/chat/stream":
-                return self.chat_stream(b)
+            if p in ("/api/chat", "/api/chat/stream"):
+                return self.submit_chat(b, p.endswith("/stream"))
             if p == "/api/practice":
                 return self.practice(b)
             if p == "/api/practice/answer":
@@ -329,6 +332,8 @@ class H(BaseHTTPRequestHandler):
             if m:
                 return self.retry_mistake(int(m.group(1)))
             return self.send_json({"error": "not found"}, 404)
+        except turns.Conflict as e:
+            return self.send_json({"error": str(e)}, 409)
         except llm.LLMError as e:
             return self.send_json({"error": "小雅暂时连不上模型，稍后再试。", "detail": str(e)[:300]}, 502)
         except ValueError as e:
@@ -391,26 +396,38 @@ class H(BaseHTTPRequestHandler):
                 cleared = bakmod.clear_learning(db.conn)
             return self.send_json({"ok": True, "cleared": cleared})
 
-    def _chat_begin(self, b):
+    def submit_chat(self, b, stream):
+        turn = turns.Turn(b)
+        with ACTIVE_TURNS.admit(db, turn, agent.STATE_KEYS) as (sid, saved):
+            if saved is not None:
+                if not stream:
+                    return self.send_json(saved)
+                self._stream_headers()
+                self._safe_emit("open", {"ts": time.time()})
+                return self._safe_emit("done", saved)
+            c = {"turn": turn, "sid": sid, "new": not turn.sid, "image_url": None}
+            try:
+                self._chat_begin(c, turn)
+                return self.chat_stream(c) if stream else self.chat(c)
+            finally:
+                if not c.get("committed"):
+                    self._discard_turn(c)
+
+    def _chat_begin(self, c, turn):
+        sid = c["sid"]
+        session = db.get_session(sid)
+        if not session:
+            raise turns.Conflict("会话不存在，请重新开始对话。")
         profile = db.get_profile() or {"grade": 8, "textbook": "人教版"}
-        text = (b.get("message") or "")[:4000]
-        image = b.get("image")
-        action = b.get("action") if b.get("action") in ("hint", "stuck", "full") else None
-        if not text and not image and not action:
-            raise ValueError("说点什么吧")
-        image_url = save_image(image) if image else None
-        sid = b.get("session_id")
-        s = db.get_session(int(sid)) if sid else None
-        new = not s
-        if new:
-            sid = db.new_session(text[:30])
-            s = db.get_session(sid)
         llm.reset_last()
-        shown = text or {"hint": "再给一点提示", "stuck": "我卡住了", "full": "看完整解法"}.get(action, "")
-        c = {"profile": profile, "text": text, "image": image, "image_url": image_url, "action": action,
-             "sid": sid, "s": s, "new": new, "shown": shown, "history": db.messages(sid), "t0": time.time()}
-        c["extras"] = self._extras(c)
-        return c
+        shown = turn.text or {"hint": "再给一点提示", "stuck": "我卡住了", "full": "看完整解法"}.get(turn.action, "")
+        c.update(profile=profile, text=turn.text, image=turn.image, action=turn.action,
+                 s=session, shown=shown, history=db.messages(sid), t0=time.time())
+        if turn.image:
+            c["image_url"] = save_image(turn.image)
+        c["samples"] = []
+        with db.transaction():
+            c["extras"] = self._extras(c)
 
     def _extras(self, c):
         """答前准备（都从本地库确定性算出）：心智推断、相关记忆、偏好、本题策略变体、教学经验、已批准的额外规则。"""
@@ -424,14 +441,27 @@ class H(BaseHTTPRequestHandler):
         thought = insight.infer(st, c["text"], c["action"], sk, misc, db.stuck_stats(subj))
         arms = st.get("arms")
         if not arms or st.get("ep_closed") or not st.get("problem"):
-            arms = evolve.choose(db, c["sid"], subj, st.get("problem") or c["text"])
+            arms = evolve.choose(db, c["sid"], subj, st.get("problem") or c["text"], pending=c["samples"])
         return {"thought": thought, "memories": memmod.retrieve(db, subj, topic, c["text"]), "prefs": memmod.get_prefs(db),
                 "arms": arms, "lessons": evolve.lessons_for(db, subj, thought.get("stuck_type")),
                 "rules": evolve.approved_rules(db), "band": band}
 
     def _chat_save(self, c, out, st):
+        c["episodes"] = []
+        with db.transaction():
+            saved = self._write_turn(c, out, st)
+        c["committed"] = True
+        # 模型摘要是附加信息。不能占住 SQLite 锁，也不能把已提交的回答改报为失败。
+        for episode in c["episodes"]:
+            try:
+                evolve.refine_summary(db, episode)
+            except Exception:
+                traceback.print_exc()
+        return saved
+
+    def _write_turn(self, c, out, st):
         sid, s, text = c["sid"], c["s"], c["text"]
-        db.add_message(sid, "user", c["shown"], c["image_url"], {"action": c["action"]})
+        user_id = db.add_message(sid, "user", c["shown"], c["image_url"], {"action": c["action"]})
         meta = {k: out.get(k) for k in ("subject", "topic", "intent", "stage", "hint_level", "student_correct", "solved", "allow_full",
                                         "strategy", "stuck_type", "misconception", "thought", "verify_fixed")}
         meta["arms"] = (st.get("arms") or {})
@@ -450,9 +480,10 @@ class H(BaseHTTPRequestHandler):
         title = s.get("title") or (st.get("problem") or text)[:30]
         if st.get("problem") and (not s.get("problem") or s.get("problem") != st.get("problem")):
             title = st["problem"][:30]
+        self._after_turn(c, out, st, mid, sk_before)
+        # 复盘也会改变 ep_start / ep_closed，先结算后持久化，追问不重复发放奖励。
         db.update_session(sid, state=st, subject=st.get("subject") or s.get("subject"),
                           topic=st.get("topic") or s.get("topic"), problem=st.get("problem"), title=title)
-        self._after_turn(c, out, st, mid, sk_before)
         # 需要看完整解法才弄懂的题，自动进错题本（带上这道题里推断出的错因和误区）
         if out.get("stage") == "full" and st.get("problem"):
             cause = db.q("SELECT stuck_type, COUNT(*) AS n FROM turn_log WHERE session_id=? AND ts>=? AND stuck_type!='' "
@@ -462,6 +493,7 @@ class H(BaseHTTPRequestHandler):
                            question=st["problem"], user_answer="（看了完整解法）", correct_answer="",
                            explain=out["reply"], source="讲解", cause=cause["stuck_type"] if cause else None,
                            misconception=misc["detail"] if misc else None)
+        c["turn"].record(db, sid, user_id, mid)
         return {"session_id": sid, "message_id": mid, "reply": out["reply"], "meta": meta,
                 "state": out.get("state"), "strategy": out.get("strategy"), "image": c["image_url"],
                 "user_text": c["shown"], "problem": st.get("problem")}
@@ -472,8 +504,10 @@ class H(BaseHTTPRequestHandler):
         old = c["s"].get("state") or {}
         st.setdefault("ep_start", c["t0"])
         if old.get("problem") and old.get("problem") != st.get("problem") and not old.get("ep_closed"):
-            evolve.close_episode(db, sid, old, "abandoned")             # 没做完就换了新题
+            c["episodes"].append(evolve.close_episode(db, sid, old, "abandoned", reflector=evolve.OfflineReflector()))
             st["ep_start"] = c["t0"]
+        if not st.get("ep_closed"):
+            evolve.log_choices(db, c["samples"])
         if out.get("student_correct") is False and st.get("subject"):
             typ = insight.classify(text, False, st.get("hint_level"), out.get("stuck_type"))[0]
             if typ:
@@ -488,34 +522,29 @@ class H(BaseHTTPRequestHandler):
         if (st.get("solved") or st.get("full_given")) and not st.get("ep_closed") and st.get("problem"):
             sk = db.skill(st.get("subject"), st.get("topic"), create=False) if st.get("topic") else None
             outcome = "full" if st.get("full_given") else "solved"
-            evolve.close_episode(db, sid, st, outcome, (sk_before or {}).get("p_l"), (sk or {}).get("p_l"))
+            c["episodes"].append(evolve.close_episode(
+                db, sid, st, outcome, (sk_before or {}).get("p_l"), (sk or {}).get("p_l"),
+                reflector=evolve.OfflineReflector()))
             st["ep_closed"] = True
         src = {"session_id": sid, "message_id": mid}
         memmod.observe_text(db, text, src)
         memmod.refresh(db, src)
 
-    def _drop_new_session(self, c):
-        if c and c.get("new"):
+    def _discard_turn(self, c):
+        if c["image_url"]:
             try:
-                db.x("DELETE FROM sessions WHERE id=?", (c["sid"],))
-            except Exception:
-                pass
+                os.remove(os.path.join(UPLOADS, os.path.basename(c["image_url"])))
+            except OSError:
+                traceback.print_exc()
+        if c["new"]:
+            db.x("DELETE FROM sessions WHERE id=? AND NOT EXISTS (SELECT 1 FROM messages WHERE session_id=?)",
+                 (c["sid"], c["sid"]))
 
-    def chat(self, b):
-        c = self._chat_begin(b)
-        try:
-            out, st = agent.respond(c["profile"], c["s"], c["history"], c["text"], c["image"], c["action"], extras=c["extras"])
-        except Exception:
-            self._drop_new_session(c)
-            raise
+    def chat(self, c):
+        out, st = agent.respond(c["profile"], c["s"], c["history"], c["text"], c["image"], c["action"], extras=c["extras"])
         return self.send_json(self._chat_save(c, out, st))
 
-    def chat_stream(self, b):
-        """SSE：event: meta / delta / status / replace / done / error。出错或客户端断开时什么都不写库，前端可原样重试。"""
-        try:
-            c = self._chat_begin(b)
-        except ValueError as e:
-            return self.send_json({"error": str(e)}, 400)
+    def _stream_headers(self):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -524,6 +553,9 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.close_connection = True
 
+    def chat_stream(self, c):
+        """SSE：以提交成功的回执为准；丢失 done 时允许原样重试。"""
+        self._stream_headers()
         wlock, stop = threading.Lock(), threading.Event()
 
         def emit(event, data):
@@ -553,13 +585,11 @@ class H(BaseHTTPRequestHandler):
             except (BrokenPipeError, ConnectionResetError):
                 pass                           # 已经写库；前端重新打开会话能看到这条回复
         except (BrokenPipeError, ConnectionResetError):
-            self._drop_new_session(c)          # 客户端走了：不写库
+            return  # submit_chat 统一清理未提交的一轮
         except llm.LLMError as e:
-            self._drop_new_session(c)
             self._safe_emit("error", {"error": "小雅暂时连不上模型，稍后再试。", "detail": str(e)[:300], "retry": True})
         except Exception as e:
             traceback.print_exc()
-            self._drop_new_session(c)
             self._safe_emit("error", {"error": "出了点问题：" + str(e)[:200], "retry": True})
         finally:
             stop.set()

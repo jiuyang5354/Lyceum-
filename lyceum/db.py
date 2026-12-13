@@ -4,13 +4,14 @@ import os
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 
 from . import mastery as M
 from . import taxonomy as TX
 from . import memory as MEM
 from . import evolve as EVO
 
-_lock = threading.Lock()
+_lock = threading.RLock()
 _mlock = threading.RLock()  # 掌握度更新是「读-算-写」，串行化
 SCHEMA_VERSION = 4
 SCHEMA = """
@@ -21,6 +22,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 CREATE TABLE IF NOT EXISTS messages (
   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, role TEXT, content TEXT,
   image TEXT, meta TEXT, created REAL);
+CREATE INDEX IF NOT EXISTS ix_messages_session_id ON messages(session_id, id);
 CREATE TABLE IF NOT EXISTS practice (
   id INTEGER PRIMARY KEY AUTOINCREMENT, session_id INTEGER, subject TEXT, topic TEXT,
   questions TEXT, results TEXT, created REAL);
@@ -78,6 +80,7 @@ class DB:
     def __init__(self, path):
         os.makedirs(os.path.dirname(path), exist_ok=True)
         self.conn = sqlite3.connect(path, check_same_thread=False)
+        self._batch = False
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript(SCHEMA + MEM.SCHEMA + EVO.SCHEMA)   # v4：记忆、误区、自进化表（只加不删）
         self.conn.commit()
@@ -230,11 +233,26 @@ class DB:
             rows = [dict(r) for r in cur.fetchall()]
         return (rows[0] if rows else None) if one else rows
 
+    @contextmanager
+    def transaction(self):
+        """一次本地提交。按掌握度→连接的既有顺序拿锁，禁止在这里等待模型或发送响应。"""
+        with _mlock, _lock:
+            if self._batch:
+                raise RuntimeError('不支持嵌套事务')
+            with self.conn:
+                self.conn.execute('BEGIN IMMEDIATE')
+                self._batch = True
+                try:
+                    yield
+                finally:
+                    self._batch = False
+
     def x(self, sql, args=()):
         with _lock:
-            cur = self.conn.execute(sql, args)
-            self.conn.commit()
-            return cur.lastrowid
+            if self._batch:
+                return self.conn.execute(sql, args).lastrowid
+            with self.conn:
+                return self.conn.execute(sql, args).lastrowid
 
     # ---- 题库：在线难度标定
     def item_stats(self):

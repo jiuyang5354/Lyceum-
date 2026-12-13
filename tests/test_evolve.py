@@ -185,6 +185,7 @@ class ServerFlowTest(unittest.TestCase):
     def tearDownClass(cls):
         llm.API_KEY = cls._key
         cls.srv.shutdown()
+        cls.srv.server_close()
         cls.mod.db.conn.close()
         shutil.rmtree(cls.dir)
 

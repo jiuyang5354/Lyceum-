@@ -316,6 +316,7 @@ class ServerFlowTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()
         cls.server_mod.db.conn.close()
         shutil.rmtree(cls.dir)
 
