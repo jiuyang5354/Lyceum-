@@ -373,6 +373,11 @@ async function openSession(id) {
 const STREAM_IDLE_MS = 60000;   // 这么久一个事件都没来，算超时
 class StreamFail extends Error { constructor(kind, msg) { super(msg); this.kind = kind; } }
 async function streamChat(body, onEvent) {
+  // 已知无法读流，就不要先提交一次 SSE 再退回 JSON。
+  if (typeof ReadableStream === 'undefined' || !ReadableStream.prototype.getReader ||
+      typeof TextDecoder === 'undefined' || typeof AbortController === 'undefined') {
+    throw new StreamFail('unsupported', '');
+  }
   const ctrl = new AbortController(); let timer = 0;
   const arm = () => { clearTimeout(timer); timer = setTimeout(() => ctrl.abort(), STREAM_IDLE_MS); };
   arm();
@@ -437,7 +442,9 @@ async function send(action) {
   const input = $('#input'); const text = input.value.trim();
   if (!text && !state.image && !action) { input.focus(); return; }
   if (action && !state.session) { toast('先发一道题过来'); return; }
-  const body = { session_id: state.session?.id, message: text, image: state.image, action };
+  // 只在主动发送时生成。重试和非流式回退沿用同一编号，不按题目文字去重。
+  const request_id = crypto.randomUUID?.() ?? Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-');
+  const body = { request_id, session_id: state.session?.id, message: text, image: state.image, action };
   input.value = ''; autosize(); clearImage();
   return chatTurn(body);
 }
@@ -465,7 +472,6 @@ async function chatTurn(body) {
         if (navSeq !== seq0) return;   // 流式中途切了会话：这轮剩下的事件不再碰当前视图
         if (ev === 'meta') {
           if (!state.session || state.session.id !== d.session_id) state.session = { id: d.session_id };
-          if (d.image) state.msgs[state.msgs.length - 1].image = d.image;
           if (d.strategy) { state.problemState = { ...state.problemState, strategy: d.strategy }; paintStrategy(); }
         } else if (ev === 'delta') { openLive(); live.raw += d.text; schedulePaint(); }
         else if (ev === 'status' && d.state === 'verifying') { openLive(); $('#liveTxt').textContent = '代回检验'; owlSay('我把你的答案代回原题验一下。'); emit('ask:verify'); }
@@ -502,7 +508,7 @@ async function chatTurn(body) {
     else if ((m.hint_level || 0) > (prevPS.hint_level || 0)) { emit('hint:advance', { level: m.hint_level }); owlSay(`提示 ${m.hint_level} / 3。慢慢来。`); }
     else { emit('ask:settle'); owlSay(m.stage === 'redirect' ? '我们还是聊回学习吧～' : '你先说说看。'); }
   } catch (e) {
-    // 出错 / 超时 / 断流：服务端什么都没写库，这里撤回半截回复，给重试按钮
+    // 断流时服务端可能已保存；重试携带原编号取回结果。
     if (navSeq !== seq0) { state.lastFail = null; return; }   // 中途切了会话：这轮的报错不写进当前视图
     if (!prevSession) state.session = null;
     state.problemState = prevPS;

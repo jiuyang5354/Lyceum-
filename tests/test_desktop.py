@@ -221,6 +221,43 @@ class SettingsHTTPTest(unittest.TestCase):
 
 
 class LauncherCheckTest(unittest.TestCase):
+    def test_duplicate_launch_does_not_start_another_server(self):
+        # 独立解释器模拟两次双击；用哨兵代替真正的 webview，不打开窗口。
+        probe = """
+import os, sys
+sys.path.insert(0, 'desktop')
+import launcher
+
+def entered():
+    print('entered', flush=True)
+    sys.stdin.readline()
+    os._exit(0)   # 模拟窗口进程异常退出，没机会清理文件
+
+launcher._open_window = lambda data_dir: entered()
+launcher.start_server = entered
+launcher.run_window()
+print('already-running', flush=True)
+"""
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+            cmd = [sys.executable, '-c', probe]
+
+            def launch(folder):
+                child = subprocess.run(cmd, input='', cwd=ROOT, env=dict(os.environ, LYCEUM_DATA=folder),
+                                       capture_output=True, text=True, timeout=12)
+                self.assertEqual(child.returncode, 0, child.stderr)
+                return child.stdout.strip()
+
+            with subprocess.Popen(cmd, cwd=ROOT, env=dict(os.environ, LYCEUM_DATA=d), text=True,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as owner:
+                try:
+                    assert owner.stdout is not None
+                    self.assertEqual(owner.stdout.readline().strip(), 'entered')
+                    self.assertEqual(launch(d), 'already-running')
+                    self.assertEqual(launch(os.path.join(d, 'other')), 'entered')
+                finally:
+                    owner.communicate('exit\n', timeout=12)
+            self.assertEqual(launch(d), 'entered')
+
     def test_refs_parser(self):
         import launcher
         html = '<link href="/css/a.css"><script src="/js/x.js"></script><a href="#/s">' \

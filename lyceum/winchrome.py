@@ -23,14 +23,29 @@ def frame_url(url, custom):
     return url + (("&" if "?" in url else "?") + "frame=custom") if custom else url
 
 
-def own_hwnd(title):
-    """本进程里标题为 title 的可见顶层窗口（不用 FindWindow，免得撞到同名的资源管理器窗口）。"""
+def activate(title, pid):
+    """重复启动时只唤起所属进程的窗口。系统可能不允许强制抢焦点。"""
+    if sys.platform != "win32" or not pid:
+        return
+    import ctypes
+    from ctypes import wintypes
+    handle = own_hwnd(title, pid)
+    if handle:
+        hwnd = wintypes.HWND(handle)
+        user = ctypes.windll.user32
+        if user.IsIconic(hwnd):
+            user.ShowWindowAsync(hwnd, 9)  # SW_RESTORE
+        user.SetForegroundWindow(hwnd)
+
+
+def own_hwnd(title, pid=None):
+    """指定进程（默认本进程）标题为 title 的可见顶层窗口。"""
     if sys.platform != "win32":
         return 0
     import ctypes
     from ctypes import wintypes
     u = ctypes.windll.user32
-    pid, found = os.getpid(), []
+    pid, found = pid or os.getpid(), []
     buf = ctypes.create_unicode_buffer(256)
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)

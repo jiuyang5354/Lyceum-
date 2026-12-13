@@ -10,6 +10,7 @@ Linux ~/.local/share/lyceum。首次启动自动建库。模型设置存在数�
     python desktop/launcher.py --headless-check  # 不开窗口：起服务、把首页引用到的静态资源全部取一遍，验证离线可用
 """
 import argparse
+import errno
 import json
 import os
 import re
@@ -232,9 +233,39 @@ def smoke_window(timeout=90):
 
 
 # ---------------- 开窗口 ----------------
+def _claim_window(file):
+    """第 0 字节作锁，后面是唤醒用的 PID。文件常驻，进程退出（包括崩溃）自动解锁。"""
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            raise
+        file.seek(1)
+        pid = file.read(16).strip()
+        if pid.isdigit():
+            winchrome.activate(TITLE, int(pid))
+        return False
+    file.seek(1)
+    file.write(str(os.getpid()).encode("ascii").ljust(16))
+    return True
+
+
 def run_window():
     data_dir = prepare_data_dir()
     _redirect_std(data_dir)
+    # 先占用数据目录，再导入 server（导入会打开数据库）和 webview。
+    fd = os.open(os.path.join(data_dir, ".lyceum-window.lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "r+b", buffering=0) as file:
+        if _claim_window(file):
+            _open_window(data_dir)
+
+
+def _open_window(data_dir):
     import webview  # pywebview
 
     try:

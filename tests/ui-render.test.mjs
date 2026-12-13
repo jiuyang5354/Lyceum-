@@ -3,6 +3,40 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const app = readFileSync(new URL('../static/js/app.js', import.meta.url), 'utf8');
+test('retry keeps its turn id, but sending the same question again starts a new turn', async () => {
+  const sent = [], state = { msgs: [], session: { id: 1 } }, input = { value: '同一个问题' };
+  const scope = { state, $: () => input, crypto: globalThis.crypto, autosize() {}, clearImage() {},
+    chatTurn(body) { sent.push({ ...body }); state.lastFail = { body }; } };
+  vm.runInNewContext(app.slice(app.indexOf('async function send(action)'), app.indexOf('async function chatTurn(body)')), scope);
+  await scope.send(); scope.retryLast();
+  input.value = '同一个问题'; await scope.send();
+  assert.ok(sent[0].request_id);
+  assert.deepEqual(sent[0], sent[1]);
+  assert.notEqual(sent[1].request_id, sent[2].request_id);
+});
+test('failed image turn keeps the original preview after meta and rollback', async () => {
+  const state = { msgs: [], session: null, problemState: {} };
+  const body = { image: 'data:image/png;base64,YQ==', request_id: 'retry-photo' };
+  const scope = { state, navSeq: 0, mood: {}, live: {}, $: () => ({ insertAdjacentHTML() {} }),
+    renderChat() {}, loadSessions() {}, emit() {}, owlMark() {}, owlSay() {},
+    StreamFail: class extends Error {}, async streamChat(_, event) {
+      event('meta', { session_id: 1, image: '/uploads/rollback.png' });
+      event('error', { error: 'save failed' });
+    } };
+  vm.runInNewContext(app.slice(app.indexOf('async function chatTurn(body)'), app.indexOf('async function practice(')), scope);
+  await scope.chatTurn(body);
+  assert.equal(state.lastFail.body, body);
+  assert.equal(state.msgs[0].image, 'data:image/png;base64,YQ==');
+  assert.equal(state.msgs[1].meta.retry, true);
+});
+test('without a streaming reader, send only the JSON request, never an extra SSE request', async () => {
+  let fetches = 0;
+  const scope = { AbortController, setTimeout, clearTimeout, ReadableStream: undefined,
+    fetch: async () => { fetches++; return { ok: true, headers: { get: () => 'text/event-stream' } }; } };
+  vm.runInNewContext(app.slice(app.indexOf('const STREAM_IDLE_MS'), app.indexOf('// 流式气泡：')), scope);
+  await assert.rejects(scope.streamChat({}, () => {}), (e) => e.kind === 'unsupported');
+  assert.equal(fetches, 0);
+});
 const escLine = app.split('\n').find((l) => l.startsWith('const esc = ')).slice(12).replace(/;$/, '');
 const esc = vm.runInNewContext('(' + escLine + ')');
 const reviewSource = app.slice(app.indexOf('function reviewBrief('), app.indexOf('function mistakeCard('));
